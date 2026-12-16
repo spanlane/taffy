@@ -62,8 +62,8 @@ struct GridContainerConstants {
     min_size: Size<Option<f32>>,
     /// The container's border-box max size, if definite
     max_size: Size<Option<f32>>,
-    /// The container's border-box preferred size, if definite
-    preferred_size: Size<Option<f32>>,
+    /// The container's resolved border-box size from known dimensions, preferred size, and aspect ratio
+    resolved_style_size: Size<Option<f32>>,
     /// The space reserved for scrollbars in each axis
     scrollbar_gutter: Point<f32>,
     /// Whether the container's overflow makes it a scroll container
@@ -132,6 +132,22 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
     } else {
         Size::NONE
     };
+    let known_dimensions_are_definite = inputs
+        .known_dimensions_are_definite
+        .zip_map(known_dimensions, |is_definite, known_dimension| is_definite || known_dimension.is_none());
+    let pre_ratio = known_dimensions.or(preferred_size);
+    let resolved_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
+        let definite_base =
+            pre_ratio.zip_map(known_dimensions_are_definite, |dim, is_definite| dim.filter(|_| is_definite));
+        let ratio_derived = definite_base
+            .maybe_sub(box_sizing_adjustment)
+            .maybe_max(Size::ZERO)
+            .maybe_apply_aspect_ratio(aspect_ratio)
+            .maybe_add(box_sizing_adjustment);
+        pre_ratio.or(ratio_derived)
+    } else {
+        pre_ratio
+    };
 
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs
@@ -158,8 +174,7 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
     let justify_content = style.grid_align_content(AbstractAxis::Inline);
     let align_items = style.align_items();
     let justify_items = style.justify_items();
-    let constrained_available_space = known_dimensions
-        .or(preferred_size)
+    let constrained_available_space = resolved_style_size
         .map(|size| size.map(AvailableSpace::Definite))
         .unwrap_or(available_space)
         .maybe_clamp(min_size, max_size)
@@ -174,8 +189,7 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
             .map_definite_value(|space| space - content_box_inset.vertical_axis_sum()),
     };
 
-    let outer_node_size =
-        known_dimensions.or(preferred_size).maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+    let outer_node_size = resolved_style_size.maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
 
     // The track sizing algorithm operates on the grid container's content box, so the min/max sizes
     // (which are border-box sizes) need converting to content-box sizes before being passed to it
@@ -195,7 +209,7 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
         padding_border_size,
         min_size,
         max_size,
-        preferred_size,
+        resolved_style_size,
         scrollbar_gutter,
         #[cfg(feature = "content_size")]
         is_scroll_container,
@@ -223,7 +237,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     node: NodeId,
     inputs: LayoutInput,
 ) -> LayoutOutput {
-    let LayoutInput { known_dimensions, run_mode, .. } = inputs;
+    let LayoutInput { run_mode, .. } = inputs;
 
     let style = tree.get_grid_container_style(node);
     let constants = compute_container_constants(tree, &style, inputs);
@@ -236,7 +250,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         padding_border_size,
         min_size,
         max_size,
-        preferred_size,
+        resolved_style_size,
         scrollbar_gutter,
         #[cfg(feature = "content_size")]
         is_scroll_container,
@@ -474,7 +488,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     debug_log!(dbg: rows.iter().map(|track| track.base_size).collect::<Vec<_>>());
 
     // 6. Compute container size
-    let resolved_style_size = known_dimensions.or(preferred_size);
     let mut container_border_box = Size {
         width: resolved_style_size
             .get(AbstractAxis::Inline)
